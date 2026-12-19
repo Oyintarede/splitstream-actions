@@ -236,6 +236,26 @@ fn initialize_sets_configuration_and_rejects_a_second_call() {
     );
 }
 
+#[test]
+fn initialize_rejects_an_address_that_is_not_a_token_contract() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let oracle = Address::generate(&env);
+    let not_a_contract = Address::generate(&env);
+    let contract_id = env.register(SplitStreamVault, ());
+    let client = SplitStreamVaultClient::new(&env, &contract_id);
+
+    assert_eq!(
+        client.try_initialize(&admin, &oracle, &not_a_contract),
+        Err(Ok(SplitStreamError::InvalidTokenAddress))
+    );
+    let token = env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    client.initialize(&admin, &oracle, &token);
+}
+
 // ── Cycle posting ──────────────────────────────────────────────────────────
 
 #[test]
@@ -285,6 +305,8 @@ fn post_cycle_root_rejects_a_zero_total() {
         t.client().try_post_cycle_root(&1, &root, &0),
         Err(Ok(SplitStreamError::InvalidAmount))
     );
+    assert_eq!(t.client().get_cycle_info(&1), None);
+    assert_eq!(t.client().get_latest_cycle(), None);
 }
 
 // ── Challenge window ───────────────────────────────────────────────────────
@@ -354,6 +376,22 @@ fn challenge_window_locks_once_claims_start() {
 }
 
 // ── Claims ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn claim_before_any_root_is_posted_fails() {
+    let t = setup();
+    let contributor = addr(&t.env, GOLDEN3[0].0);
+    let proof = Vec::new(&t.env);
+
+    assert_eq!(
+        t.client()
+            .try_credit_claim(&contributor, &1, &GOLDEN3[0].1, &proof),
+        Err(Ok(SplitStreamError::CycleNotFound))
+    );
+    assert!(!t.client().has_claimed(&1, &contributor));
+    assert_eq!(t.client().get_balance(&contributor), 0);
+    assert_eq!(t.client().get_latest_cycle(), None);
+}
 
 #[test]
 fn claim_is_rejected_before_the_challenge_window_elapses() {
@@ -429,6 +467,80 @@ fn claim_rejects_a_wrong_amount_double_claim_and_unknown_cycle() {
 }
 
 #[test]
+fn claim_for_a_valid_leaf_pays_exactly_once() {
+    let t = setup();
+    let client = t.client();
+    let leaves = leaves_of(&t.env, &GOLDEN3);
+    let root = root_of(&t.env, &leaves);
+
+    t.env.ledger().set_timestamp(1_000);
+    client.post_cycle_root(&1, &root, &GOLDEN3[0].1);
+    t.env.ledger().set_timestamp(1_000 + CHALLENGE_WINDOW_SECS);
+
+    let contributor = addr(&t.env, GOLDEN3[0].0);
+    let proof = proof_for(&t.env, &leaves, 0);
+    client.credit_claim(&contributor, &1, &GOLDEN3[0].1, &proof);
+
+    assert_eq!(client.get_balance(&contributor), GOLDEN3[0].1);
+    assert_eq!(client.get_total_credited(), GOLDEN3[0].1);
+    assert_eq!(
+        client.try_credit_claim(&contributor, &1, &GOLDEN3[0].1, &proof),
+        Err(Ok(SplitStreamError::AlreadyClaimed))
+    );
+    assert_eq!(client.get_balance(&contributor), GOLDEN3[0].1);
+    assert_eq!(client.get_total_credited(), GOLDEN3[0].1);
+}
+
+#[test]
+fn claim_with_a_tampered_sibling_rejects_the_proof() {
+    let t = setup();
+    let client = t.client();
+    let leaves = leaves_of(&t.env, &GOLDEN3);
+    let root = root_of(&t.env, &leaves);
+
+    t.env.ledger().set_timestamp(1_000);
+    client.post_cycle_root(&1, &root, &GOLDEN3[0].1);
+    t.env.ledger().set_timestamp(1_000 + CHALLENGE_WINDOW_SECS);
+
+    let contributor = addr(&t.env, GOLDEN3[0].0);
+    let mut proof = proof_for(&t.env, &leaves, 0);
+    let sibling = proof
+        .get(0)
+        .expect("the three-leaf proof has a sibling")
+        .to_array();
+    let mut tampered = sibling;
+    tampered[0] ^= 1;
+    proof.set(0, BytesN::from_array(&t.env, &tampered));
+
+    assert_eq!(
+        client.try_credit_claim(&contributor, &1, &GOLDEN3[0].1, &proof),
+        Err(Ok(SplitStreamError::InvalidProof))
+    );
+    assert_eq!(client.get_balance(&contributor), 0);
+    assert_eq!(client.get_total_credited(), 0);
+    assert!(!client.has_claimed(&1, &contributor));
+}
+
+#[test]
+fn claim_for_an_unknown_cycle_returns_cycle_not_found() {
+    let t = setup();
+    let client = t.client();
+    let leaves = leaves_of(&t.env, &GOLDEN3);
+    let root = root_of(&t.env, &leaves);
+
+    t.env.ledger().set_timestamp(1_000);
+    client.post_cycle_root(&1, &root, &GOLDEN3[0].1);
+    t.env.ledger().set_timestamp(1_000 + CHALLENGE_WINDOW_SECS);
+
+    let contributor = addr(&t.env, GOLDEN3[0].0);
+    let proof = proof_for(&t.env, &leaves, 0);
+    assert_eq!(
+        client.try_credit_claim(&contributor, &999, &GOLDEN3[0].1, &proof),
+        Err(Ok(SplitStreamError::CycleNotFound))
+    );
+}
+
+#[test]
 fn claim_can_never_exceed_the_posted_cycle_total() {
     let t = setup();
     let client = t.client();
@@ -446,6 +558,32 @@ fn claim_can_never_exceed_the_posted_cycle_total() {
         client.try_credit_claim(&contributor, &1, &GOLDEN3[0].1, &proof),
         Err(Ok(SplitStreamError::CycleTotalExceeded))
     );
+}
+
+#[test]
+fn cumulative_claims_can_never_exceed_the_posted_cycle_total() {
+    let t = setup();
+    let client = t.client();
+    let leaves = leaves_of(&t.env, &GOLDEN3);
+    let root = root_of(&t.env, &leaves);
+
+    t.env.ledger().set_timestamp(1_000);
+    client.post_cycle_root(&1, &root, &GOLDEN3[0].1);
+    t.env.ledger().set_timestamp(1_000 + CHALLENGE_WINDOW_SECS);
+
+    let first = addr(&t.env, GOLDEN3[0].0);
+    let first_proof = proof_for(&t.env, &leaves, 0);
+    client.credit_claim(&first, &1, &GOLDEN3[0].1, &first_proof);
+
+    let second = addr(&t.env, GOLDEN3[1].0);
+    let second_proof = proof_for(&t.env, &leaves, 1);
+    assert_eq!(
+        client.try_credit_claim(&second, &1, &GOLDEN3[1].1, &second_proof),
+        Err(Ok(SplitStreamError::CycleTotalExceeded))
+    );
+
+    assert_eq!(client.get_total_credited(), GOLDEN3[0].1);
+    assert!(!client.has_claimed(&1, &second));
 }
 
 // ── Withdrawals ────────────────────────────────────────────────────────────
